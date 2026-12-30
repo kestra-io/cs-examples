@@ -1,0 +1,79 @@
+id: ansible_demo_hosts
+namespace: solutions.infra.governed
+description: Two small SSH-ready containers for the ansible_configure flow. Run with operation destroy to remove them.
+
+inputs:
+  - id: operation
+    type: SELECT
+    values: [apply, drift_check, destroy]
+    defaults: apply
+  - id: auto_approve
+    type: BOOL
+    defaults: false
+
+tasks:
+  - id: deploy
+    type: io.kestra.plugin.ee.terraform.Deploy
+    mode: "{{ inputs.operation == 'drift_check' ? 'DRIFT_CHECK' : 'APPLY' }}"
+    destroy: "{{ inputs.operation == 'destroy' }}"
+    autoApprove: "{{ inputs.auto_approve }}"
+    inputFiles:
+      main.tf: |
+        terraform {
+          required_providers {
+            docker = {
+              source  = "kreuzwerker/docker"
+              version = "~> 4.0"
+            }
+          }
+        }
+
+        resource "docker_image" "alpine" {
+          name         = "alpine:3.22"
+          keep_locally = true
+        }
+
+        resource "docker_container" "host" {
+          for_each = toset(["web1", "web2"])
+          name     = "ansible-demo-${each.key}"
+          hostname = each.key
+          image    = docker_image.alpine.image_id
+
+          # sshd and python, all Ansible needs
+          command = ["sh", "-c", "apk add --no-cache openssh python3 && ssh-keygen -A && passwd -u root; exec /usr/sbin/sshd -D -e"]
+
+          # public half of the ANSIBLE_DEMO_SSH_KEY secret
+          upload {
+            file        = "/root/.ssh/authorized_keys"
+            content     = "{{ secret(key='ANSIBLE_SSH_PUB_KEY', namespace=flow.namespace) }}"
+            permissions = "0600"
+          }
+        }
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    deployment:
+      id: ansible-demo
+      displayName: Ansible demo hosts
+      actions:                              # day 2 buttons on the deployment
+        - namespace: solutions.infra.governed
+          flowId: ansible_demo_hosts
+          label: "Infrastructure: apply, check drift or destroy"
+        - namespace: solutions.infra.governed
+          flowId: ansible_configure
+          label: "Configuration: deploy a release or check drift"
+          when:                             # no hosts to configure otherwise
+            - field: status
+              operator: EQUAL_TO
+              value: active
+    resourceMappings:
+      docker_container:
+        metadata:
+          name: "{{ attributes.name }}"
+          host: "{{ attributes.network_data[0].ip_address }}"   # what Configure connects to
+
+  - id: wait_for_ssh
+    type: io.kestra.plugin.core.flow.Sleep
+    runIf: "{{ inputs.operation == 'apply' }}"
+    duration: PT15S

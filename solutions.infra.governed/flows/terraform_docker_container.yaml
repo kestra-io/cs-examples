@@ -1,0 +1,176 @@
+id: terraform_docker_container
+namespace: solutions.infra.governed
+description: |
+  Reference flow for io.kestra.plugin.ee.terraform.Deploy, using a local nginx container.
+  One flow, three operations: apply, drift_check, destroy.
+  Needs volume-enabled: true for the Docker task runner (it mounts the Docker socket).
+
+inputs:
+  - id: operation
+    type: SELECT
+    values: [apply, drift_check, destroy]
+    defaults: apply
+  - id: container_name
+    type: STRING
+    defaults: tf-demo-nginx
+  - id: port
+    type: INT
+    defaults: 18088
+    min: 1024
+    max: 65535
+  - id: auto_approve
+    type: BOOL
+    defaults: false
+
+tasks:
+  - id: deploy
+    type: io.kestra.plugin.ee.terraform.Deploy
+    description: Plan, review, apply. Creates deploy_plan and deploy_apply child tasks.
+
+    # ---------- 1. Terraform project ----------
+    directory: terraform/docker-demo        # where terraform runs, relative to the working dir
+    inputFiles:                             # inline content is rendered by Pebble
+      terraform/docker-demo/main.tf: |
+        terraform {
+          required_providers {
+            docker = {
+              source  = "kreuzwerker/docker"
+              version = "~> 4.0"
+            }
+          }
+        }
+
+        # reads DOCKER_HOST from env
+        provider "docker" {}
+
+        resource "docker_image" "nginx_image" {
+          name         = "nginx:1.27-alpine"
+          keep_locally = true
+        }
+
+        resource "docker_container" "nginx_container" {
+          name  = "{{ inputs.container_name }}"
+          image = docker_image.nginx_image.image_id
+
+          ports {
+            internal = 80
+            external = {{ inputs.port }}
+            ip       = "127.0.0.1"
+          }
+
+          labels {
+            label = "managed-by"
+            value = "kestra-terraform"
+          }
+        }
+
+        output "url" { value = "http://localhost:{{ inputs.port }}" }
+        output "container_id" { value = docker_container.nginx_container.id }
+    namespaceFiles:                         # also loads matching namespace files, if any
+      enabled: true
+      include:
+        - terraform/docker-demo/**
+    # variables: {port: 18088}              # for code with variable blocks, e.g. namespace files (no Pebble there)
+    env:                                    # credentials and CLI settings
+      DOCKER_HOST: unix:///var/run/docker.sock
+
+    # ---------- 2. State ----------
+    # No backend in main.tf, so Kestra stores the state encrypted.
+    state:
+      workspace: demo
+      # key and config are for a backend declared in the code, e.g. backend "s3" {}:
+      # key: docker-demo.tfstate
+      # config: {bucket: my-bucket, region: eu-west-1}
+
+    # ---------- 3. What to do ----------
+    mode: "{{ inputs.operation == 'drift_check' ? 'DRIFT_CHECK' : 'APPLY' }}"
+    destroy: "{{ inputs.operation == 'destroy' }}"
+    lockTimeout: PT10M                      # wait if another run holds this deployment
+
+    # ---------- 4. Where it runs ----------
+    containerImage: hashicorp/terraform:1.5.7
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+
+    # ---------- 5. Review ----------
+    title: "{{ inputs.operation }} {{ inputs.container_name }}"
+    autoApprove: "{{ inputs.auto_approve }}"
+    assignment:
+      users: ["{{ labels.system.username ?? '' }}"]
+      groups: [Platform Ops]
+    # decisions: {approve: Go ahead, deny: Stop}   # replaces Apply / Revert the drift / Keep the drift
+    commentRequired: ON_DENY                # NEVER, ALWAYS, ON_DENY, ON_APPROVE
+    inputs:                                 # extra fields in the review dialog
+      - id: change_ticket
+        type: STRING
+        required: false
+    case:
+      enabled: true
+      severity: LOW
+      description: "Requested by {{ labels.system.username ?? 'a system flow' }}"
+      sla: PT30M
+      deduplicationKey: "docker-demo-{{ inputs.container_name }}-{{ inputs.operation }}"
+      # id: reuse a case opened earlier in the same execution
+    inAppNotification: true
+    timeout: PT1H                           # how long the review stays open
+
+    # ---------- 6. After the decision ----------
+    # CONTINUE, WARN, FAIL, SUCCEED, CANCEL, KILL
+    approveBehavior: CONTINUE
+    denyBehavior: CANCEL
+    expireBehavior: CANCEL
+    onWait:                                 # before the pause
+      - id: waiting
+        type: io.kestra.plugin.core.log.Log
+        message: Plan is ready, waiting for a review
+    onApprove:                              # also runs when no review was needed
+      - id: approved
+        type: io.kestra.plugin.core.log.Log
+        message: Approved, or nothing to review
+    onDeny:
+      - id: denied
+        type: io.kestra.plugin.core.log.Log
+        message: Denied, or drift kept
+    errors:
+      - id: failed
+        type: io.kestra.plugin.core.log.Log
+        level: ERROR
+        message: Plan or apply failed
+    finally:
+      - id: always
+        type: io.kestra.plugin.core.log.Log
+        message: Runs whatever happened
+
+    # ---------- 7. Asset inventory ----------
+    deployment:
+      id: "docker-demo-{{ inputs.container_name }}"
+      displayName: "Docker demo ({{ inputs.container_name }})"
+      description: nginx container managed by Terraform
+      owner: "{{ labels.system.username ?? '' }}"
+      ttl: P1D                              # lease, only marks it expired
+      emitResources: true                   # one asset per terraform resource
+      actions:                              # buttons on the deployment
+        - namespace: solutions.infra.governed
+          flowId: terraform_docker_container
+          label: Run again, check drift or destroy
+    resourceMappings:                       # metadata for types Kestra doesn't map
+      docker_container:
+        metadata:
+          name: "{{ attributes.name }}"
+          image: "{{ resources['docker_image.nginx_image'].name }}"
+          port: "{{ attributes.ports[0].external }}"
+
+    # ---------- 8. Common task properties ----------
+    runIf: "{{ inputs.port > 1023 }}"
+    logLevel: INFO
+    allowFailure: false
+    allowWarning: true
+    disabled: false
+
+  - id: result
+    type: io.kestra.plugin.core.log.Log
+    runIf: "{{ inputs.operation == 'apply' }}"
+    message: "{{ outputs.deploy.decision }}: {{ outputs.deploy.outputs.url ?? 'no url' }}"
