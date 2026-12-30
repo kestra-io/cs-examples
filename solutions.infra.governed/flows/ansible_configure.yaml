@@ -1,0 +1,170 @@
+id: ansible_configure
+namespace: solutions.infra.governed
+description: |
+  Reference flow for io.kestra.plugin.ee.ansible.Configure.
+  Run ansible_demo_hosts first: it creates the two containers configured here.
+
+inputs:
+  - id: operation
+    type: SELECT
+    values: [apply, drift_check]
+    defaults: apply
+  - id: release
+    type: STRING
+    dependsOn:                              # a drift check uses the release recorded on the hosts
+      inputs: [operation]
+      condition: "{{ inputs.operation == 'apply' }}"
+    defaults: "1.0.0"
+  - id: auto_approve
+    type: BOOL
+    defaults: false
+
+tasks:
+  - id: configure
+    type: io.kestra.plugin.ee.ansible.Configure
+    description: Check, review, run. Creates configure_check and configure_run child tasks.
+
+    # ---------- 1. Ansible project ----------
+    directory: ansible                      # where ansible runs, relative to the working dir
+    playbook: site.yml                      # relative to directory
+    inputFiles:                             # Jinja goes inside verbatim, Pebble renders the rest
+      ansible/site.yml: |
+        {% verbatim %}
+        - hosts: all
+          gather_facts: true
+          vars:
+            services: [{name: web}, {name: api}]
+          tasks:
+            - name: Write the app configuration
+              community.general.ini_file:
+                path: /etc/demo.ini
+                section: app
+                option: "{{ item.key }}"
+                value: "{{ item.value }}"
+                mode: "0644"
+              loop:
+                - {key: release, value: "{{ release }}"}
+                - {key: services, value: "{{ services | community.general.json_query('[].name') | join(',') }}"}
+              tags: [config]
+            - name: Set the login message
+              ansible.builtin.copy:
+                dest: /etc/motd
+                content: "{{ inventory_hostname }} runs release {{ release }}\n"
+              tags: [config]
+            - name: Upgrade every package
+              community.general.apk:
+                upgrade: true
+              tags: [slow]
+        {% endverbatim %}
+      ansible/smoke.yml: |
+        {% verbatim %}
+        - hosts: all
+          gather_facts: false
+          tasks:
+            - name: The release is the expected one
+              ansible.builtin.command: grep -q "release = {{ release }}" /etc/demo.ini
+              changed_when: false
+        {% endverbatim %}
+      ansible/id_demo: "{{ secret('ANSIBLE_DEMO_SSH_KEY') }}"
+    namespaceFiles:                         # also loads matching namespace files, if any
+      enabled: true
+      include:
+        - ansible/**
+    # recorded on the hosts, drift_check sends none so the recorded values are used
+    extraVars: "{{ (inputs.operation == 'apply' ? {'release': inputs.release} : {}) | toJson }}"
+    env:                                    # credentials and Ansible settings
+      ANSIBLE_PRIVATE_KEY_FILE: id_demo
+      ANSIBLE_REMOTE_USER: root
+      ANSIBLE_HOST_KEY_CHECKING: "false"    # throwaway hosts only, remove it to let Kestra track host keys
+      ANSIBLE_PYTHON_INTERPRETER: auto_silent   # no "discovered Python interpreter" warnings
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"    # no "new release of pip" notice, logged as ERROR
+
+    # ---------- 2. Hosts ----------
+    hosts:
+      deployment: ansible-demo              # every asset of this deployment with a host metadata
+      # inventory: inventory.ini            # or a file in directory, instead of deployment
+
+    # ---------- 3. What to run ----------
+    mode: "{{ inputs.operation == 'drift_check' ? 'DRIFT_CHECK' : 'APPLY' }}"
+    tags: [config]                          # --tags
+    skipTags: [slow]                        # --skip-tags
+    forks: 5                                # --forks
+    verbosity: 0                            # 0 to 4, like -v to -vvvv
+    lockTimeout: PT10M                      # wait if another run holds this deployment
+
+    # ---------- 4. Rollout ----------
+    rollout:
+      serial: ["1", "100%"]                   # one canary host, then the rest
+      maxFailPercentage: 0                  # stop at the first failed host
+    validate: smoke.yml                     # run on the changed hosts of each batch
+
+    # ---------- 5. Dependencies ----------
+    galaxyDependencies:
+      - community.general:>=10.0.0
+    pythonDependencies:
+      - jmespath
+    autoInstallGalaxyRequirements: true     # requirements.yml in directory, if any
+    autoInstallPythonRequirements: true     # requirements.txt in directory, if any
+    dependencyCacheEnabled: true
+    dependencyCacheTtl: P7D
+
+    # ---------- 6. Where it runs ----------
+    containerImage: cytopia/ansible:2.20-tools-0.59
+    taskRunner:
+      type: io.kestra.plugin.scripts.runner.docker.Docker
+      pullPolicy: IF_NOT_PRESENT
+
+    # ---------- 7. Review ----------
+    title: "{{ inputs.operation == 'apply' ? 'Deploy release ' ~ inputs.release : 'Drift check' }}"
+    # check has hosts, changed, notChecked and drift
+    autoApprove: "{{ inputs.auto_approve and check.notChecked == 0 }}"
+    assignment:
+      users: ["{{ labels.system.username ?? '' }}"]
+      groups: [Platform Ops]
+    # decisions: {approve: Go ahead, deny: Stop}   # replaces Apply / Revert the drift / Keep the drift
+    commentRequired: ON_DENY
+    inputs:                                 # extra fields in the review dialog
+      - id: change_ticket
+        type: STRING
+        required: false
+    case:
+      enabled: true
+      severity: LOW
+      description: "Requested by {{ labels.system.username ?? 'a system flow' }}"
+      sla: PT30M
+    inAppNotification: true
+    timeout: PT1H                           # how long the review stays open
+
+    # ---------- 8. After the decision ----------
+    # CONTINUE, WARN, FAIL, SUCCEED, CANCEL, KILL
+    approveBehavior: CONTINUE
+    denyBehavior: CANCEL                    # keeping a drift ends in WARNING instead
+    expireBehavior: CANCEL
+    onWait:
+      - id: waiting
+        type: io.kestra.plugin.core.log.Log
+        message: Check is done, waiting for a review
+    onApprove:                              # also runs when no review was needed
+      - id: approved
+        type: io.kestra.plugin.core.log.Log
+        message: Approved, or nothing to review
+    onDeny:
+      - id: denied
+        type: io.kestra.plugin.core.log.Log
+        message: Denied, or drift kept
+    errors:
+      - id: failed
+        type: io.kestra.plugin.core.log.Log
+        level: ERROR
+        message: Check, run or validation failed
+    finally:
+      - id: always
+        type: io.kestra.plugin.core.log.Log
+        message: Runs whatever happened
+
+    # ---------- 9. Common task properties ----------
+    runIf: "{{ inputs.release != '' }}"
+    logLevel: INFO
+    allowFailure: false
+    allowWarning: true
+    disabled: false
